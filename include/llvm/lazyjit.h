@@ -71,6 +71,12 @@ public:
   void registerInstance(const Runtime::Instance::ModuleInstance &ModInst,
                         std::shared_ptr<const AST::Module> Module) noexcept;
 
+  /// Bind an instantiated module instance matching a prepared AST module copy
+  /// (e.g. a cloned core module inside a component instance) via its loaded
+  /// intrinsics symbol.
+  void registerInstance(const Runtime::Instance::ModuleInstance &ModInst,
+                        const AST::Module &Module) noexcept;
+
   /// Drop the per-instance bindings of a module instance. The module-level
   /// JIT state is kept so a later instantiation of the same AST module can
   /// rebind it.

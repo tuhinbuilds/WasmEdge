@@ -41,6 +41,8 @@ Executor::runFunction(Runtime::StackManager &StackMgr,
     StackMgr.push(Params[I]);
   }
 
+  EXPECTED_TRY(checkLazyCompilation(&Func));
+
   // Enter and execute function.
   Expect<void> Res =
       enterFunction(StackMgr, Func, Func.getInstrs().end(), false, true)

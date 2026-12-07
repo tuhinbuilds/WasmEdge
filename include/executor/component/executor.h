@@ -41,6 +41,10 @@
 #include <vector>
 
 namespace WasmEdge {
+namespace VM {
+class ComponentVM;
+} // namespace VM
+
 namespace Executor {
 
 namespace Component {
@@ -101,6 +105,14 @@ public:
   /// Whether a string is well-formed UTF-8, as a string of a host must be.
   bool isValidUTF8(std::string_view Str) const noexcept;
 
+  /// Register a callback invoked after instantiating a core module definition.
+  void registerCoreModuleInstantiatedCallback(
+      std::function<void(const Runtime::Instance::ModuleInstance &,
+                         const AST::Module &)>
+          Callback) noexcept {
+    CoreModuleInstantiatedHandler = std::move(Callback);
+  }
+
   /// \name Host operations on streams and futures.
   /// @{
   /// A new stream or future of the host of Frame; returns the handles of its
@@ -137,6 +149,8 @@ public:
   /// @}
 
 private:
+  friend class VM::ComponentVM;
+
   /// The flat value limits before values go through memory.
   static inline constexpr const uint32_t MaxFlatParams = 16;
   static inline constexpr const uint32_t MaxFlatAsyncParams = 4;
@@ -838,6 +852,10 @@ private:
   /// \name Data of component executor.
   /// @{
   Executor &Core;
+  /// Callback invoked after instantiating a core module instance.
+  std::function<void(const Runtime::Instance::ModuleInstance &,
+                     const AST::Module &)>
+      CoreModuleInstantiatedHandler;
   /// Whether the calling OS thread runs an entry.
   static thread_local bool InEntry;
   /// @}

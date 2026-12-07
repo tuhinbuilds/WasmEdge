@@ -18,6 +18,7 @@
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -105,7 +106,7 @@ bool isReinstantiable(
 } // namespace
 
 struct LazyJITEngine::Impl {
-  struct ModuleState {
+  struct SharedModuleState {
     /// Shared ownership of the AST module for on-demand compilation. Held
     /// from prepare time on, so the AST module pointers used as map keys
     /// below can never dangle or be reused by another allocation.
@@ -114,24 +115,41 @@ struct LazyJITEngine::Impl {
     Data LLData;
     /// Per-module ORC LLJIT holding the generated code.
     std::shared_ptr<JITLibrary> JITLib;
+    /// Unique intrinsics table slot pointer inside JITLib, shared by copies of
+    /// the prepared AST module (such as component core modules).
+    const void *IntrSymbolKey = nullptr;
     /// Resolved machine code addresses of lazily compiled functions, keyed
     /// by local function index. Survives re-instantiations, so rebinding
     /// restores compiled functions without further JIT symbol lookups.
     std::unordered_map<uint32_t, WasmFunctionCodeAddress> CompiledCode;
-    /// Reverse lookup from function instance to function index.
-    std::unordered_map<const Runtime::Instance::FunctionInstance *, uint32_t>
-        FuncIndices;
     /// Number of imported functions of the module.
     uint32_t ImportFuncCount = 0;
   };
 
+  struct InstanceState {
+    /// Shared JIT compilation state for this instance's AST module.
+    std::shared_ptr<SharedModuleState> Shared;
+    /// Reverse lookup from function instance to function index.
+    std::unordered_map<const Runtime::Instance::FunctionInstance *, uint32_t>
+        FuncIndices;
+  };
+
   Impl(const Configure &C) noexcept : Conf(C) {}
+
+  bool isSharedUsedByInstances(const SharedModuleState *Target) const noexcept {
+    for (const auto &[ModInst, InstState] : States) {
+      if (InstState.Shared.get() == Target) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /// Locate the bound state and the local function index when the function
   /// still needs lazy compilation. Returns {nullptr, 0} when there is
   /// nothing to do. The caller must hold Mutex (shared or exclusive); all
   /// writers hold it exclusively, so shared-locked reads are race-free.
-  std::pair<ModuleState *, uint32_t>
+  std::pair<InstanceState *, uint32_t>
   findPendingCompile(const Runtime::Instance::ModuleInstance *ModInst,
                      const Runtime::Instance::FunctionInstance *FuncInst) {
     // Already compiled or not a wasm function: nothing to do. Checked first
@@ -156,23 +174,46 @@ struct LazyJITEngine::Impl {
       return {nullptr, 0};
     }
     const uint32_t FuncIdx = IdxIt->second;
-    if (FuncIdx < State.ImportFuncCount) {
+    if (FuncIdx < State.Shared->ImportFuncCount) {
       return {nullptr, 0};
     }
-    const uint32_t LocalFuncIdx = FuncIdx - State.ImportFuncCount;
-    if (State.CompiledCode.count(LocalFuncIdx) > 0) {
-      return {nullptr, 0};
-    }
+    const uint32_t LocalFuncIdx = FuncIdx - State.Shared->ImportFuncCount;
     return {&State, LocalFuncIdx};
+  }
+
+  void bindInstance(const Runtime::Instance::ModuleInstance &ModInst,
+                    const std::shared_ptr<SharedModuleState> &Shared) noexcept {
+    InstanceState InstState;
+    InstState.Shared = Shared;
+
+    const auto FuncInsts = ModInst.getFunctionInstances();
+    InstState.FuncIndices.reserve(FuncInsts.size());
+    for (uint32_t I = 0; I < FuncInsts.size(); ++I) {
+      InstState.FuncIndices.emplace(FuncInsts[I], I);
+    }
+
+    // Restore functions already compiled for this AST module (from prior
+    // instantiations or sibling instances sharing the prepared module).
+    for (const auto &[LocalFuncIdx, Address] : Shared->CompiledCode) {
+      upgradeToCompiled(FuncInsts,
+                        size_t{Shared->ImportFuncCount} + LocalFuncIdx,
+                        *Shared->JITLib, Address);
+    }
+
+    States.insert_or_assign(&ModInst, std::move(InstState));
   }
 
   const Configure Conf;
   mutable std::shared_mutex Mutex;
-  /// States prepared but not yet bound to a module instance, keyed by the
-  /// AST module owned by the state itself.
-  std::unordered_map<const AST::Module *, ModuleState> PendingStates;
+  /// States prepared for module instantiations, keyed by AST module pointer.
+  std::unordered_map<const AST::Module *, std::shared_ptr<SharedModuleState>>
+      PendingStates;
+  /// Same prepared states indexed by loaded intrinsics symbol pointer for
+  /// copied AST modules (e.g. inside component instances).
+  std::unordered_map<const void *, std::shared_ptr<SharedModuleState>>
+      PreparedBySymbol;
   /// States bound to instantiated module instances.
-  std::unordered_map<const Runtime::Instance::ModuleInstance *, ModuleState>
+  std::unordered_map<const Runtime::Instance::ModuleInstance *, InstanceState>
       States;
 };
 
@@ -186,32 +227,41 @@ LazyJITEngine::prepare(std::shared_ptr<const AST::Module> Module) {
   if (!Module) {
     return Unexpect(ErrCode::Value::WrongVMWorkflow);
   }
-  Impl::ModuleState State;
-  State.Module = std::move(Module);
+  auto State = std::make_shared<Impl::SharedModuleState>();
+  State->Module = std::move(Module);
 
   Compiler InfraCompiler(PImpl->Conf);
   EXPECTED_TRY(InfraCompiler.checkConfigure());
 
-  EXPECTED_TRY(State.LLData,
-               InfraCompiler.compileInfrastructure(*State.Module));
+  EXPECTED_TRY(State->LLData,
+               InfraCompiler.compileInfrastructure(*State->Module));
 
   JIT JITEngine(PImpl->Conf);
-  EXPECTED_TRY(auto Exec, JITEngine.loadLazy(State.LLData));
-  State.JITLib = std::static_pointer_cast<JITLibrary>(Exec);
-
-  State.ImportFuncCount = State.Module->getImportFuncCount();
+  EXPECTED_TRY(auto Exec, JITEngine.loadLazy(State->LLData));
+  State->JITLib = std::static_pointer_cast<JITLibrary>(Exec);
+  State->IntrSymbolKey =
+      static_cast<const void *>(State->JITLib->getIntrinsics().get());
+  State->ImportFuncCount = State->Module->getImportFuncCount();
 
   std::unique_lock Lock(PImpl->Mutex);
-  // Prune pending states nobody can re-instantiate anymore.
+  // Prune pending states nobody can re-instantiate anymore and no instance
+  // currently references.
   for (auto It = PImpl->PendingStates.begin();
        It != PImpl->PendingStates.end();) {
-    if (isReinstantiable(It->second.Module)) {
+    if (isReinstantiable(It->second->Module) ||
+        PImpl->isSharedUsedByInstances(It->second.get())) {
       ++It;
     } else {
+      if (It->second->IntrSymbolKey != nullptr) {
+        PImpl->PreparedBySymbol.erase(It->second->IntrSymbolKey);
+      }
       It = PImpl->PendingStates.erase(It);
     }
   }
-  const auto *Key = State.Module.get();
+  const auto *Key = State->Module.get();
+  if (State->IntrSymbolKey != nullptr) {
+    PImpl->PreparedBySymbol.insert_or_assign(State->IntrSymbolKey, State);
+  }
   PImpl->PendingStates.insert_or_assign(Key, std::move(State));
   return Exec;
 }
@@ -227,24 +277,22 @@ void LazyJITEngine::registerInstance(
   if (It == PImpl->PendingStates.end()) {
     return;
   }
-  auto State = std::move(It->second);
-  PImpl->PendingStates.erase(It);
+  PImpl->bindInstance(ModInst, It->second);
+}
 
-  const auto FuncInsts = ModInst.getFunctionInstances();
-  State.FuncIndices.reserve(FuncInsts.size());
-  for (uint32_t I = 0; I < FuncInsts.size(); ++I) {
-    State.FuncIndices.emplace(FuncInsts[I], I);
+void LazyJITEngine::registerInstance(
+    const Runtime::Instance::ModuleInstance &ModInst,
+    const AST::Module &Module) noexcept {
+  const auto *Key = static_cast<const void *>(Module.getSymbol().get());
+  if (Key == nullptr) {
+    return;
   }
-
-  // Rebinding after a re-instantiation: the fresh function instances start
-  // in interpreter mode, so restore the functions already compiled in
-  // earlier instantiations from their persisted code addresses.
-  for (const auto &[LocalFuncIdx, Address] : State.CompiledCode) {
-    upgradeToCompiled(FuncInsts, size_t{State.ImportFuncCount} + LocalFuncIdx,
-                      *State.JITLib, Address);
+  std::unique_lock Lock(PImpl->Mutex);
+  auto It = PImpl->PreparedBySymbol.find(Key);
+  if (It == PImpl->PreparedBySymbol.end()) {
+    return;
   }
-
-  PImpl->States.insert_or_assign(&ModInst, std::move(State));
+  PImpl->bindInstance(ModInst, It->second);
 }
 
 void LazyJITEngine::unregisterInstance(
@@ -254,17 +302,16 @@ void LazyJITEngine::unregisterInstance(
   if (It == PImpl->States.end()) {
     return;
   }
-  // Drop only the per-instance bindings; the module-level JIT state moves
-  // back to the pending map so a later instantiation of the same AST module
-  // (which skips prepare because its executable is already hooked) rebinds
-  // it instead of silently losing lazy compilation.
-  auto State = std::move(It->second);
+  auto Shared = std::move(It->second.Shared);
   PImpl->States.erase(It);
-  State.FuncIndices.clear();
-  // Keep the state only while it can be rebound; otherwise drop it instead
-  // of leaking the JIT and its compiled code.
-  if (const auto *Key = State.Module.get(); isReinstantiable(State.Module)) {
-    PImpl->PendingStates.insert_or_assign(Key, std::move(State));
+  // Keep the module state only while it can still be rebound or another active
+  // instance references it; otherwise drop it instead of leaking the JIT.
+  if (!isReinstantiable(Shared->Module) &&
+      !PImpl->isSharedUsedByInstances(Shared.get())) {
+    PImpl->PendingStates.erase(Shared->Module.get());
+    if (Shared->IntrSymbolKey != nullptr) {
+      PImpl->PreparedBySymbol.erase(Shared->IntrSymbolKey);
+    }
   }
 }
 
@@ -292,14 +339,28 @@ Expect<void> LazyJITEngine::compileOnDemand(
   std::unique_lock Lock(PImpl->Mutex);
   // Re-locate under the exclusive lock; the state may have changed between
   // the two locks.
-  auto [StatePtr, LocalFuncIdx] = PImpl->findPendingCompile(ModInst, FuncInst);
-  if (StatePtr == nullptr) {
+  auto [InstStatePtr, LocalFuncIdx] =
+      PImpl->findPendingCompile(ModInst, FuncInst);
+  if (InstStatePtr == nullptr) {
     return {};
   }
-  auto &State = *StatePtr;
+  auto &Shared = *InstStatePtr->Shared;
 
-  auto BatchLocals = collectCallGraphBatch(
-      LocalFuncIdx, *State.Module, State.ImportFuncCount, State.CompiledCode);
+  // If another instance of the same prepared module already compiled this
+  // function, upgrade this instance's function pointers without recompiling.
+  if (auto CompiledIt = Shared.CompiledCode.find(LocalFuncIdx);
+      CompiledIt != Shared.CompiledCode.end()) {
+    const auto FuncInsts = ModInst->getFunctionInstances();
+    for (const auto &[Idx, Addr] : Shared.CompiledCode) {
+      upgradeToCompiled(FuncInsts, size_t{Shared.ImportFuncCount} + Idx,
+                        *Shared.JITLib, Addr);
+    }
+    return {};
+  }
+
+  auto BatchLocals =
+      collectCallGraphBatch(LocalFuncIdx, *Shared.Module,
+                            Shared.ImportFuncCount, Shared.CompiledCode);
 
   spdlog::debug(
       "[lazy-jit]: lazy compiling batch ({} local funcs) for entry local {}"sv,
@@ -316,58 +377,71 @@ Expect<void> LazyJITEngine::compileOnDemand(
   // and a state only exists after a successful prepare, so re-validating
   // here would only repeat its per-proposal warnings once per batch.
   Compiler BatchCompiler(PImpl->Conf);
-  EXPECTED_TRY(
-      auto CompiledData,
-      BatchCompiler
-          .compileFunctions(std::move(State.LLData), *State.Module, BatchLocals)
-          .map_error(LogError("lazy JIT function compilation"sv)));
-  State.LLData = std::move(CompiledData);
+  EXPECTED_TRY(auto CompiledData,
+               BatchCompiler
+                   .compileFunctions(std::move(Shared.LLData), *Shared.Module,
+                                     BatchLocals)
+                   .map_error(LogError("lazy JIT function compilation"sv)));
+  Shared.LLData = std::move(CompiledData);
 
   std::vector<uint32_t> BatchGlobal;
   BatchGlobal.reserve(BatchLocals.size());
   for (uint32_t L : BatchLocals) {
-    BatchGlobal.push_back(State.ImportFuncCount + L);
+    BatchGlobal.push_back(Shared.ImportFuncCount + L);
   }
 
   // The JIT library is created in prepare() and lives as long as the state.
-  assuming(State.JITLib);
+  assuming(Shared.JITLib);
   JIT JITEngine(PImpl->Conf);
   EXPECTED_TRY(auto ResolvedAddresses,
-               JITEngine.add(*State.JITLib, State.LLData, BatchGlobal)
+               JITEngine.add(*Shared.JITLib, Shared.LLData, BatchGlobal)
                    .map_error(LogError("lazy JIT add"sv)));
 
-  // The machine code now lives in the persisted JIT regardless of the
-  // instance bindings, so record each address before upgrading its instance.
-  const auto FuncInsts = ModInst->getFunctionInstances();
   for (size_t I = 0; I < BatchLocals.size(); ++I) {
-    State.CompiledCode.emplace(BatchLocals[I], ResolvedAddresses[I]);
-    upgradeToCompiled(FuncInsts, BatchGlobal[I], *State.JITLib,
-                      ResolvedAddresses[I]);
+    Shared.CompiledCode.emplace(BatchLocals[I], ResolvedAddresses[I]);
+  }
+
+  // Upgrade every bound module instance sharing this prepared module so no
+  // sibling instance stays in interpreter mode for the newly compiled batch.
+  for (const auto &[BoundModInst, BoundState] : PImpl->States) {
+    if (BoundState.Shared.get() == &Shared) {
+      const auto FuncInsts = BoundModInst->getFunctionInstances();
+      for (size_t I = 0; I < BatchLocals.size(); ++I) {
+        upgradeToCompiled(FuncInsts, BatchGlobal[I], *Shared.JITLib,
+                          ResolvedAddresses[I]);
+      }
+    }
   }
 
   spdlog::debug(
       "[lazy-jit]: lazy compilation completed for batch of {} functions, "
       "total compiled: {}"sv,
-      BatchLocals.size(), State.CompiledCode.size());
+      BatchLocals.size(), Shared.CompiledCode.size());
 
   return {};
 }
 
 uint32_t LazyJITEngine::compiledFunctionCount() const noexcept {
   std::shared_lock Lock(PImpl->Mutex);
+  std::unordered_set<const Impl::SharedModuleState *> Seen;
   uint32_t Count = 0;
   for (const auto &Pair : PImpl->States) {
-    Count += static_cast<uint32_t>(Pair.second.CompiledCode.size());
+    if (Seen.insert(Pair.second.Shared.get()).second) {
+      Count += static_cast<uint32_t>(Pair.second.Shared->CompiledCode.size());
+    }
   }
   // Pending states of unbound modules still hold live compiled code.
   for (const auto &Pair : PImpl->PendingStates) {
-    Count += static_cast<uint32_t>(Pair.second.CompiledCode.size());
+    if (Seen.insert(Pair.second.get()).second) {
+      Count += static_cast<uint32_t>(Pair.second->CompiledCode.size());
+    }
   }
   return Count;
 }
 
 void LazyJITEngine::clear() noexcept {
   std::unique_lock Lock(PImpl->Mutex);
+  PImpl->PreparedBySymbol.clear();
   PImpl->PendingStates.clear();
   PImpl->States.clear();
 }

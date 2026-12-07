@@ -423,6 +423,16 @@ public:
     }
     return CoreTagInsts[Idx];
   }
+  /// Owned core module instances of this component instance.
+  Span<const std::unique_ptr<ModuleInstance>>
+  getOwnedCoreModuleInstances() const noexcept {
+    return OwnedCoreModInsts;
+  }
+  /// Owned nested component instances of this component instance.
+  Span<const std::unique_ptr<ComponentInstance>>
+  getOwnedComponentInstances() const noexcept {
+    return OwnedCompInsts;
+  }
   /// @}
 
   /// \name The canonical `handles` table.

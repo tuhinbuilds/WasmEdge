@@ -30,6 +30,10 @@
 #include "runtime/instance/component/component.h"
 #include "validator/validator.h"
 
+#ifdef WASMEDGE_USE_LLVM
+#include "llvm/lazyjit.h"
+#endif
+
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -186,6 +190,13 @@ public:
   /// Getter for statistics.
   Statistics::Statistics &getStatistics() noexcept { return Stat; }
 
+#ifdef WASMEDGE_USE_LLVM
+  /// Getter for the number of lazily compiled functions.
+  uint32_t getLazyCompiledFuncCount() const noexcept {
+    return LazyEngine ? LazyEngine->compiledFunctionCount() : 0;
+  }
+#endif
+
 private:
   /// Release and terminate the component instances of a container, then clear
   /// it.
@@ -207,6 +218,9 @@ private:
   Expect<void>
   unsafeRegisterComponent(std::string_view Name,
                           const AST::Component::Component &CompAST);
+  Expect<void> unsafeRegisterComponent(
+      std::string_view Name,
+      const std::shared_ptr<AST::Component::Component> &CompAST);
   Expect<void>
   unsafeRegisterComponent(const Runtime::Instance::ComponentInstance &CompInst);
 
@@ -216,6 +230,15 @@ private:
   unsafeLoadWasm(std::unique_ptr<AST::Component::Component> CompAST);
 
   Expect<void> unsafeValidate();
+  Expect<void> unsafeLoadJITExecutable(
+      const std::shared_ptr<AST::Component::Component> &CompAST);
+  Expect<void>
+  unsafeLoadCoreJITExecutable(const std::shared_ptr<AST::Module> &Module);
+  Expect<void> unsafeLoadComponentJITExecutable(
+      AST::Component::Component &CompAST,
+      const std::shared_ptr<AST::Component::Component> &Owner);
+  void unregisterLazyInstances(
+      const Runtime::Instance::ComponentInstance &CompInst) noexcept;
   Expect<void> unsafeInstantiate();
 
   Expect<std::vector<std::pair<ComponentValVariant, ComponentValType>>>
@@ -259,6 +282,12 @@ private:
   /// @{
   Loader::Loader LoaderEngine;
   Validator::Validator ValidatorEngine;
+#ifdef WASMEDGE_USE_LLVM
+  /// Lazy JIT engine. Created only when the run mode is LazyJIT. Declared
+  /// before CoreExecutorEngine and ExecutorEngine so it outlives the lazy
+  /// callbacks referencing it.
+  std::unique_ptr<LLVM::LazyJITEngine> LazyEngine;
+#endif
   Executor::Executor CoreExecutorEngine;
   /// @}
 
@@ -269,7 +298,7 @@ private:
   /// Reference to the component store.
   Runtime::Component::StoreManager &StoreRef;
   /// Loaded AST component.
-  std::unique_ptr<AST::Component::Component> Comp;
+  std::shared_ptr<AST::Component::Component> Comp;
   /// Active component instance.
   std::unique_ptr<Runtime::Instance::ComponentInstance> ActiveCompInst;
   /// Registered component instances by user.

@@ -210,6 +210,9 @@ ComponentExecutor::instantiateModule(
   } else {
     EXPECTED_TRY(Core.instantiateModule(ModuleFinder, *ModInst, Mod));
   }
+  if (CoreModuleInstantiatedHandler) {
+    CoreModuleInstantiatedHandler(*ModInst, Mod);
+  }
   return ModInst;
 }
 
